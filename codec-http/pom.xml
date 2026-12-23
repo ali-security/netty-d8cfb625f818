@@ -150,6 +150,14 @@
                   <new>method void io.netty.handler.codec.http.HttpObjectDecoder::clearContentLength()</new>
                   <justification>Added for RFC 9112 Transfer-Encoding / Content-Length handling.</justification>
                 </item>
+                <item>
+                  <ignore>true</ignore>
+                  <code>java.annotation.added</code>
+                  <regex>true</regex>
+                  <new>.*io\.netty\.handler\.codec\.spdy\.SpdyHttpDecoder.*</new>
+                  <annotation>@io.netty.channel.ChannelHandlerMask.Skip</annotation>
+                  <justification>SpdyHttpDecoder moves stream cleanup from channelInactive to handlerRemoved.</justification>
+                </item>
               </differences>
             </revapi.differences>
           </analysisConfiguration>
