@@ -48,6 +48,7 @@ public class HttpContentDecompressor extends HttpContentDecoder {
             "io.netty.noJdkZlibDecoder", PlatformDependent.javaVersion() < 7);
 
     private final boolean strict;
+    private final int maxAllocation;
 
     /**
      * Create a new {@link HttpContentDecompressor} in non-strict mode.
@@ -63,7 +64,33 @@ public class HttpContentDecompressor extends HttpContentDecoder {
      *                  more lenient fashion.
      */
     public HttpContentDecompressor(boolean strict) {
+        this(strict, 0);
+    }
+
+    /**
+     * Create a new {@link HttpContentDecompressor} in non-strict mode.
+     *
+     * @param maxAllocation Maximum size of the decompression buffer. Must be &gt;= 0.
+     *                      If zero, maximum size is not limited.
+     */
+    public HttpContentDecompressor(int maxAllocation) {
+        this(false, maxAllocation);
+    }
+
+    /**
+     * Create a new {@link HttpContentDecompressor}.
+     *
+     * @param strict    if {@code true} use strict handling of deflate if used, otherwise handle it in a
+     *                  more lenient fashion.
+     * @param maxAllocation Maximum size of the decompression buffer. Must be &gt;= 0.
+     *                      If zero, maximum size is not limited.
+     */
+    public HttpContentDecompressor(boolean strict, int maxAllocation) {
+        if (maxAllocation < 0) {
+            throw new IllegalArgumentException("maxAllocation: " + maxAllocation + " (expected >= 0)");
+        }
         this.strict = strict;
+        this.maxAllocation = maxAllocation;
     }
 
     @Override
@@ -71,28 +98,37 @@ public class HttpContentDecompressor extends HttpContentDecoder {
         if (GZIP.contentEqualsIgnoreCase(contentEncoding) ||
             X_GZIP.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), newZlibDecoder(ZlibWrapper.GZIP));
+                    ctx.channel().config(), newZlibDecoder(ZlibWrapper.GZIP),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
         if (DEFLATE.contentEqualsIgnoreCase(contentEncoding) ||
             X_DEFLATE.contentEqualsIgnoreCase(contentEncoding)) {
             final ZlibWrapper wrapper = strict ? ZlibWrapper.ZLIB : ZlibWrapper.ZLIB_OR_NONE;
             // To be strict, 'deflate' means ZLIB, but some servers were not implemented correctly.
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), newZlibDecoder(wrapper));
+                    ctx.channel().config(), newZlibDecoder(wrapper),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
+        // Brotli/Snappy/Zstd decoders do not enforce the configured maxAllocation natively, so a
+        // decompression bomb can bypass the limit (CVE-2026-42587). Append a guard that caps the
+        // cumulative decompressed output of the message. The zlib decoders above only bound the size of
+        // each decompression buffer, so they get the very same guard to make the limit cumulative as well.
         if (Brotli.isAvailable() && BR.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-              ctx.channel().config(), new HttpBrotliDecoder());
+              ctx.channel().config(), new HttpBrotliDecoder(),
+              new HttpDecompressionAllocationGuard(maxAllocation));
         }
 
         if (SNAPPY.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), new SnappyFrameDecoder());
+                    ctx.channel().config(), new SnappyFrameDecoder(),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
 
         if (Zstd.isAvailable() && ZSTD.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), new HttpZstdDecoder());
+                    ctx.channel().config(), new HttpZstdDecoder(),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
 
         // 'identity' or unsupported
@@ -102,7 +138,8 @@ public class HttpContentDecompressor extends HttpContentDecoder {
     /**
      * Creates the {@link ZlibDecoder} used for {@code gzip} / {@code deflate}, choosing between the JDK and the
      * JZlib based implementation like {@link ZlibCodecFactory} does. The decoders forward their output in bounded
-     * buffers as it is produced, so the whole expansion of an input chunk is never held in memory at once.
+     * buffers as it is produced, so the whole expansion of an input chunk is never held in memory at once; the
+     * configured {@code maxAllocation} is enforced by the {@link HttpDecompressionAllocationGuard} that follows them.
      */
     private static ZlibDecoder newZlibDecoder(ZlibWrapper wrapper) {
         if (PlatformDependent.javaVersion() < 7 || NO_JDK_ZLIB_DECODER) {
